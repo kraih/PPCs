@@ -11,7 +11,7 @@
 
 Add `async sub` and `await` to the language, a small built-in future class, and a minimal event loop, so that asynchronous Perl code no longer has to choose between incompatible CPAN ecosystems.
 
-The proposal has three layers. The syntax layer adds `async sub`/`async method` and the `await` operator behind `use feature 'async'`. Calling an async sub runs it until its first `await` and returns an `async::future`. The future layer defines that class and a small method protocol, already implemented by CPAN's `Future` and `Mojo::Promise`, that makes any object awaitable. The loop layer provides one event loop per interpreter with timers, filehandle readiness and signals, a handful of functions in the `async::` namespace (`run`, `sleep`, `readable`, `writable`, `signal`, `gather`, `race`, `timeout`), and a backend interface so existing loops can drive it or be driven by it.
+The proposal has three layers. The syntax layer adds `async sub`/`async method` and the `await` operator behind `use feature 'async'`. Calling an async sub runs it until its first `await` and returns an `async::future`. The future layer defines that class and a small method protocol, already implemented by CPAN's `Future` and `Mojo::Promise`, that makes any object awaitable. The loop layer provides one event loop per interpreter with timers, signals and four I/O operations (`read`, `write`, `accept`, `connect`), plus `run`, `sleep`, `gather`, `race` and `timeout`, all in the `async::` namespace. I/O is specified as operations, not readiness, so both reactor and proactor backends can implement it, and a backend interface lets existing loops drive the core loop or be driven by it.
 
 Streams, TLS, DNS, subprocesses and synchronisation primitives are deliberately left to CPAN.
 
@@ -74,7 +74,21 @@ CPAN's `Future` and `Mojo::Promise` represent two camps with different semantics
 
 ### A loop in core, but only a minimal one
 
-`asyncio` is about 15,000 lines, most of it transports, protocols, streams, TLS and subprocess support. None of that is needed to unify ecosystems. What is needed is the smallest common substrate: timers, readiness, signals, and an interface a different loop can implement. Everything else can be built on it, on CPAN, once.
+`asyncio` is about 15,000 lines, most of it transports, protocols, streams, TLS and subprocess support. None of that is needed to unify ecosystems. What is needed is the smallest common substrate: timers, basic I/O, signals, and an interface a different loop can implement. Everything else can be built on it, on CPAN, once.
+
+### Operations as the interface, readiness as a capability
+
+Event loops come in two shapes. A reactor reports that a handle is ready, and the program then does the I/O. A proactor is given the operation and reports when it has finished. Every major Perl loop is a reactor. Windows completion ports and Linux io_uring are proactors.
+
+The relationship is one-way. A reactor implements "read up to N bytes" trivially: wait for readiness, then `sysread`. A proactor cannot in general implement "tell me when this is readable". An interface made of operations therefore excludes neither kind of backend, while an interface made of readiness excludes proactors.
+
+asyncio shows both halves. Its selector and proactor loops implement the same `sock_recv`, `sock_sendall`, `sock_accept` and `sock_connect` (checked in `selector_events.py` and `proactor_events.py` of Python 3.15), while `add_reader` exists only on the selector loop. `Future::IO` on CPAN also defines its backend interface as operations.
+
+So the user-facing I/O is four operations, and the default backend remains a `select` reactor that implements them the simple way. Core ships no proactor code and does not rule one out.
+
+Readiness is kept as a second, narrower capability, guaranteed for sockets. Two things need it. C libraries that expose a descriptor and ask to be called when it is readable (database clients, libcurl, resolvers) cannot be driven any other way. Existing TLS code such as IO::Socket::SSL works on readiness of the underlying socket; asyncio had to reimplement TLS over memory BIOs to run on its proactor loop (`sslproto.py:323`).
+
+Operations have costs that readiness does not. A pending read holds a buffer for as long as it is pending, and an operation already in flight cannot always be aborted. The cancellation rule under Loop functions exists for the second.
 
 ## Specification
 
@@ -213,27 +227,32 @@ When a suspended invocation is destroyed because nothing can resume it any more,
 
 Cancellation travels down, towards what is being waited for. It does not travel up: a sub awaiting a future that someone else cancels receives an ordinary, catchable `async::error` exception at its `await`. Both directions match `Future::AsyncAwait` (verified by experiment).
 
-`async::error` is the class of the two exceptions this proposal creates itself. It has `message`, `is_cancelled` and `is_timeout`, and stringifies to its message.
+`async::error` is the class of the exceptions this proposal creates itself. It has `message`, `errno`, `is_cancelled` and `is_timeout`, and stringifies to its message.
 
 ### Loop functions
 
-One loop exists per interpreter. All functions are called fully qualified and nothing is exported, because `sleep`, `wait`, `any` and `all` are already builtins.
+One loop exists per interpreter. All functions are called fully qualified and nothing is exported, because `sleep`, `read`, `write`, `accept`, `connect`, `any` and `all` are already builtins.
 
 | Function | Meaning |
 |---|---|
 | `async::run($awaitable)` | Run the loop until `$awaitable` is ready; return its result or throw its failure. Throws if the loop is already running, or if nothing is left to wait for. |
 | `async::sleep($seconds)` | A future that completes after the delay. `async::sleep(0)` yields to the loop. |
-| `async::readable($fh)` | A future that completes when `$fh` can be read without blocking. |
-| `async::writable($fh)` | The same for writing. |
+| `async::read($fh, $max)` | Completes with a string of 1 to `$max` bytes, or the empty string at end of file. |
+| `async::write($fh, $data)` | Completes when all of `$data` has been written. |
+| `async::accept($fh)` | Completes with the new handle and the peer address. |
+| `async::connect($fh, $address)` | Completes when the socket is connected. `$address` is a packed address, as for `connect`. |
+| `async::readable($fh)`, `async::writable($fh)` | Complete when a socket is ready. See below. |
 | `async::signal($name)` | A future that completes at the next delivery of the signal. |
 | `async::gather(@awaitables)` | Completes with all results, flattened, in argument order. The first failure cancels the rest and fails the whole. |
 | `async::race(@awaitables)` | Takes the outcome of whichever is ready first and cancels the rest. |
 | `async::timeout($seconds, $awaitable)` | The outcome of `$awaitable`, or cancels it and fails with an `async::error` when the time is up. |
 | `async::loop` | The current loop object. `async::loop($new)` replaces it, which is only allowed while the loop is idle. |
 
-Cancelling any of these futures removes its timer or watcher.
+The four operations work on bytes and bypass PerlIO buffering, like `sysread` and `syswrite`. They must not be mixed with `readline` or `print` on the same handle, and the loop may put the handle into non-blocking mode. A handle may have one read or accept pending, and one write or connect, at a time. An I/O error fails the future with an `async::error` whose `errno` is the value of `$!`.
 
-`readable` and `writable` report readiness only. The caller performs the I/O with `sysread`, `syswrite`, `accept` and so on, on a non-blocking handle. Buffered `readline` must not be mixed with them.
+Cancelling any of these futures releases its timer, watcher or operation. Cancelling a read or an accept never loses data or a connection: a backend that cannot abort the operation in time keeps the result for the next operation of that kind on the handle. After a cancelled write, an unknown part of the data may have been written.
+
+`readable` and `writable` are guaranteed for sockets. On other handles, or on a backend that cannot provide readiness, they throw. They exist for wrapping C libraries and TLS implementations that do their own I/O.
 
 While a signal is being watched, the loop owns that entry in `%SIG` and restores the previous handler afterwards.
 
@@ -245,14 +264,17 @@ A loop object implements:
 |---|---|
 | `time` | Seconds as a float, monotonic where the platform allows. |
 | `watch_time($seconds, $code)` | Call `$code` once after the delay. Returns a handle. |
-| `watch_io($fh, $mode, $code)` | Call `$code` whenever `$fh` is ready; `$mode` is `'r'` or `'w'`. Returns a handle. |
 | `watch_signal($name, $code)` | Call `$code` on each delivery. Returns a handle. |
-| `unwatch($handle)` | Remove a watcher. |
+| `read($fh, $max, $code)`, `write($fh, $data, $code)`, `accept($fh, $code)`, `connect($fh, $address, $code)` | Start the operation and call `$code->($errno, @result)` when it finishes. Each returns a handle. |
+| `watch_io($fh, $mode, $code)` | Call `$code` whenever socket `$fh` is ready; `$mode` is `'r'` or `'w'`. Returns a handle. |
+| `unwatch($handle)` | Remove a watcher or abort an operation. |
 | `call_soon($code)` | Call `$code` on the next iteration. |
 | `run_once` | Wait for and dispatch one batch of events. |
 | `run`, `stop`, `is_running` | Run until stopped. |
 
 The `async::` functions are written against this interface only. An exception thrown by a callback propagates out of `run`.
+
+Core supplies the four operations for any loop that has `watch_io`: wait for readiness, then call `sysread`, `syswrite` or `accept`, or check the outcome of `connect`. A reactor backend therefore implements only timers, signals and `watch_io`. A proactor backend implements the four operations natively, and may restrict `watch_io` to sockets or leave it out.
 
 A replacement loop lets both directions of integration work. A fast backend (EV, libuv) can drive core async code, and a framework's loop can install itself so that its own watchers and core's share one loop. The methods correspond closely to what existing loops already offer:
 
@@ -267,6 +289,8 @@ A replacement loop lets both directions of integration work. A fast backend (EV,
 
 (The asyncio and Mojo::Reactor columns were checked against installed source. IO::Async and AnyEvent are not installed here and are from memory.)
 
+The four operations correspond to asyncio's `sock_recv`, `sock_sendall`, `sock_accept` and `sock_connect`, and to `Future::IO`'s `read`, `write`, `accept` and `connect`. The Perl loops in the table have no equivalent at loop level; they offer stream classes built on readiness.
+
 ### Portability
 
 Perl runs on platforms that differ widely in what the operating system offers, so each layer states what it needs.
@@ -278,14 +302,17 @@ Perl runs on platforms that differ widely in what the operating system offers, s
 | Capability | Requirement | Where it is limited |
 |---|---|---|
 | Timers, `call_soon` | `select` used as a sleep, or `sleep` | One-second resolution if `select` is unavailable (VMS built without sockets, `perlvms`). |
-| Readiness on sockets | `select` | Works wherever sockets exist. |
-| Readiness on pipes, terminals, other handles | `select` on non-sockets | Not on Win32, VMS or RISC OS (`perlport`, entry for `select`). The call throws a documented "not supported on this platform" exception. |
+| Operations and readiness on sockets | `select` | Works wherever sockets exist. |
+| Operations on pipes and terminals | `select` on non-sockets | Not with the default backend on Win32, VMS or RISC OS (`perlport`, entry for `select`). The operation fails with a documented exception. A native backend can supply them. |
+| Operations on regular files | none | `select` always reports files as ready, so with the default backend these run at once and may block. |
 | Signals | `%SIG` | Win32 has few real signals; `kill` and `alarm` are emulated (`perlport`). |
 | Monotonic time | `clock_gettime(CLOCK_MONOTONIC)` | Falls back to wall-clock time. |
 
 The loop does not depend on `poll` (`d_poll` is undefined on Win32 and Plan 9, and `IO::Poll` already emulates it with `select`, `dist/IO/poll.h:23`), nor on `fork`, `fcntl` (not implemented on Win32), `sigaction` or threads. It may use `poll` internally where present to avoid `FD_SETSIZE` limits, with identical behaviour.
 
-Scalable or platform-specific backends (epoll, kqueue, IOCP, VMS `$QIO`) plug in through the backend interface without any change to user code. `asyncio` has the same split between its selector and proactor loops.
+Scalable or platform-specific backends (epoll, kqueue, io_uring, Windows completion ports) plug in through the backend interface without any change to user code. Because user code calls operations, a completion-based backend is a full replacement. `asyncio` has the same split between its selector and proactor loops.
+
+One limit applies to any Windows backend. Completion ports need handles opened for overlapped I/O, and Perl's Win32 layer never asks for that: `FILE_FLAG_OVERLAPPED` does not occur anywhere in `win32/`. Handles from `open` would need a thread pool or a different way of being opened. A completion-based backend does not by itself make pipes work on Windows. (From the source and the Win32 documentation; not tested.)
 
 **Interpreter cloning must be defined**, because `fork` on Win32 is emulated by cloning the interpreter (`perlfork`). Proposed rule: in a cloned interpreter, every pending future is cancelled, suspended invocations are discarded, and the loop starts empty.
 
@@ -304,6 +331,8 @@ New runtime errors:
 * `Can't "%s" out of an async sub`
 * `async::run called while the loop is running`
 * `async::run: nothing left to wait for`
+* `A %s is already pending on this handle`
+* `Readiness is not available for this handle`
 
 New warnings:
 
@@ -399,17 +428,19 @@ sub lookup ($resolver, $name) {
 }
 ```
 
-Non-blocking read with core alone.
+An echo server with core alone. `serve` is called without `await`, so each client runs concurrently; this is the eager model at work. The same code runs unchanged on a reactor or a proactor backend.
 
 ```perl
-use Errno qw(EAGAIN EWOULDBLOCK);
+async sub serve ($client) {
+    while (length(my $data = await async::read($client, 65536))) {
+        await async::write($client, $data);
+    }
+}
 
-async sub read_some ($sock) {
+async sub listener ($server) {
     while (1) {
-        my $n = sysread $sock, my $buf, 65536;
-        return $buf if defined $n;
-        die "read: $!" unless $! == EAGAIN || $! == EWOULDBLOCK;
-        await async::readable($sock);
+        my $client = await async::accept($server);
+        serve($client);
     }
 }
 ```
@@ -422,6 +453,7 @@ There is no core branch. Feasibility rests on existing CPAN code.
 
 * `Future::AsyncAwait` implements suspension and resumption of a running sub on unmodified perls back to 5.16, with the eager and cancellation semantics specified here.
 * `Mojo::Reactor::Poll` and IO::Async's select loop show that the default loop is a few hundred lines of Perl on `select` or `poll`.
+* `Future::IO` is prior art for an operation-level interface with pluggable backends. Its backends provide `poll`, `sleep`, `sysread`, `syswrite` and `waitpid` (from its documentation).
 * A useful next step is a CPAN prototype of `async::future` and the `async::` functions on top of `Future::AsyncAwait`'s `future_class` option. That would let the API be tried before any core work.
 
 Where a core implementation touches blead:
@@ -440,7 +472,8 @@ Where a core implementation touches blead:
 * `local` across `await`, together with invocation-local storage that follows the logical call chain, as Python's `contextvars` do. Plain save-and-restore of `local` would not be visible to an awaited callee after its first suspension, so the two should be designed together.
 * Top-level `await` in the main program, as `Future::AsyncAwait` allows.
 * Asynchronous iteration and generators.
-* Operation-level I/O (awaitable read, write, accept, connect), which completion-based backends such as IOCP can implement where readiness cannot be. `Future::IO` defines its interface at this level.
+* Datagram operations (`recv`, `send`). Until then, datagram sockets use `readable` and `writable`.
+* Truly asynchronous file I/O, which needs a completion-based backend or a thread pool.
 * Streams, TLS, DNS, subprocesses and child-process watching.
 * Locks, semaphores, queues and task groups. All can be written in Perl on top of this proposal.
 * Lexical import of the `async::` functions under non-conflicting names.
@@ -459,15 +492,20 @@ Where a core implementation touches blead:
 * **`sub foo :async { ... }`.** An attribute would avoid the `threads` conflict, but every other language and all existing Perl code write `async sub`, and it reads poorly with `method`.
 * **`async` as a weak keyword.** See Backwards Compatibility.
 * **`await` accepting plain values, as in JavaScript.** Being strict catches mistakes such as awaiting a sub reference, and can be relaxed later.
+* **Readiness as the only I/O interface.** This was the first version of this draft. It matches every existing Perl loop but excludes completion-based backends. See Rationale.
+* **Operations only, with no readiness.** C libraries that expose a descriptor, and existing TLS code, could not be integrated.
 * **Completing futures through the loop, as Python and JavaScript do.** It would make the syntax layer depend on the core loop being the one that is running, which breaks incremental adoption.
 
 ## Open Issues
 
 * **`await` precedence.** `Future::AsyncAwait` parses a wider operand: there, `await $f || 7` is `await($f || 7)` (verified by experiment). Named unary precedence is consistent with the rest of Perl but is a porting difference.
-* **Names.** `async::` as the namespace and `async::future` as the class. `async` and `asyncio` are unused on CPAN; `Async` is taken. `gather`, `race`, `readable` and `writable` are provisional.
+* **Names.** `async::` as the namespace and `async::future` as the class. `async` and `asyncio` are unused on CPAN; `Async` is taken. `gather`, `race`, `readable` and `writable` are provisional. `read`, `write`, `accept` and `connect` share names with builtins, which is why they are never exported.
 * **Exception objects.** Core has no exception classes. `async::error` is the minimum needed to tell a timeout from other failures and should follow whatever core adopts.
 * **`fork` and threads.** A real `fork` gives the child a copy of all watchers. A reset operation may be needed, as `Mojo::IOLoop->reset` provides. The cloning rule under Portability needs review by someone who knows `perl_clone`.
-* **Non-socket handles on Windows.** Readiness cannot cover pipes and consoles there. Operation-level I/O (Future Scope) is the likely answer, and may deserve to be in the first version.
+* **Which backend core ships.** The interface allows a reactor or a proactor. This draft ships a `select` reactor because it is small and runs on every platform. Whether core should also ship a completion-based backend, for Windows in particular, is open.
+* **Windows handles.** See the limit under Portability. Pipes and consoles on Windows need either a thread pool or handles opened for overlapped I/O, whichever backend is used.
+* **Cancelling an operation in flight.** The rule that a cancelled read or accept loses nothing gives completion-based backends a buffering duty. It needs review by someone who has written one.
+* **One pending operation per direction per handle.** Simple to specify, but it rules out queued writes; callers must serialise them.
 * **Arity errors.** They throw synchronously, following `Future::AsyncAwait`. JavaScript would fail the future instead.
 * **Scalar-context `await`.** Returning the first value follows existing practice but is a new rule for Perl.
 * **Loading.** Whether `async::` functions are always available or need `use async`.
